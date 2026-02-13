@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+vosk
+requests
+firebase-admin
+python-dotenv
+python-multipart
