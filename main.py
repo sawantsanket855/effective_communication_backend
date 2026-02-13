@@ -17,9 +17,10 @@ from vosk import Model, KaldiRecognizer
 import firebase_admin
 from firebase_admin import credentials, firestore
 
-# ============================
+
+# =====================================================
 # LOAD ENV VARIABLES
-# ============================
+# =====================================================
 
 load_dotenv()
 
@@ -34,9 +35,10 @@ if not firebase_admin._apps:
 
 db = firestore.client()
 
-# ============================
+
+# =====================================================
 # FASTAPI APP
-# ============================
+# =====================================================
 
 app = FastAPI()
 
@@ -47,9 +49,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ============================
-# LOAD VOSK MODEL ONCE
-# ============================
+
+# =====================================================
+# LOAD VOSK MODEL ONCE (IMPORTANT)
+# =====================================================
 
 MODEL_PATH = "vosk-model-small-en-us-0.15"
 
@@ -57,9 +60,10 @@ print("Loading Vosk model...")
 VOSK_MODEL = Model(MODEL_PATH)
 print("Vosk model loaded successfully!")
 
-# ============================
+
+# =====================================================
 # REQUEST MODEL
-# ============================
+# =====================================================
 
 class TaskRequest(BaseModel):
     userId: str
@@ -67,9 +71,10 @@ class TaskRequest(BaseModel):
     dayId: str
     taskId: str
 
-# ============================
+
+# =====================================================
 # TOKENIZER
-# ============================
+# =====================================================
 
 def tokenize_with_index(text):
     tokens = []
@@ -81,9 +86,10 @@ def tokenize_with_index(text):
         })
     return tokens
 
-# ============================
+
+# =====================================================
 # SPEECH TO TEXT
-# ============================
+# =====================================================
 
 def get_spoken_text(firebase_url):
 
@@ -92,6 +98,7 @@ def get_spoken_text(firebase_url):
     wav_file = f"{uid}.wav"
 
     try:
+        # DOWNLOAD
         r = requests.get(firebase_url, stream=True)
         r.raise_for_status()
 
@@ -99,6 +106,7 @@ def get_spoken_text(firebase_url):
             for chunk in r.iter_content(8192):
                 f.write(chunk)
 
+        # CONVERT
         subprocess.run([
             "ffmpeg",
             "-y",
@@ -107,7 +115,7 @@ def get_spoken_text(firebase_url):
             "-ar", "16000",
             "-sample_fmt", "s16",
             wav_file
-        ])
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         result = []
 
@@ -132,9 +140,10 @@ def get_spoken_text(firebase_url):
         if os.path.exists(wav_file):
             os.remove(wav_file)
 
-# ============================
-# MAIN API (LIKE DJANGO)
-# ============================
+
+# =====================================================
+# MAIN API (IDENTICAL TO DJANGO STRUCTURE)
+# =====================================================
 
 @app.post("/update_mistake_recording")
 def update_mistake_recording(req: TaskRequest):
@@ -153,7 +162,6 @@ def update_mistake_recording(req: TaskRequest):
     )
 
     doc = task_ref.get()
-
     if not doc.exists:
         return {"error": "Task not found"}
 
@@ -173,6 +181,10 @@ def update_mistake_recording(req: TaskRequest):
 
     spoken_text = get_spoken_text(firebaseRecordingUrl)
 
+    # =====================================================
+    # MISTAKE DETECTION (EXACT DJANGO LOGIC)
+    # =====================================================
+
     orig_tokens = tokenize_with_index(actual_content)
     spok_tokens = tokenize_with_index(spoken_text)
 
@@ -181,29 +193,76 @@ def update_mistake_recording(req: TaskRequest):
 
     matcher = difflib.SequenceMatcher(None, orig_words, spok_words)
 
-    replacedCount = insertedCount = missingCount = 0
+    mistakes = []
+    insertedCount = 0
+    missingCount = 0
+    replacedCount = 0
 
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+
         if tag == "delete":
-            missingCount += (i2 - i1)
+            for idx in range(i1, i2):
+                t = orig_tokens[idx]
+                mistakes.append({
+                    "tag": "delete",
+                    "expected": {"start": t["start"], "end": t["end"]},
+                })
+                missingCount += 1
+
         elif tag == "insert":
-            insertedCount += (j2 - j1)
+            for idx in range(j1, j2):
+                t = spok_tokens[idx]
+                mistakes.append({
+                    "tag": "insert",
+                    "spoken": {"start": t["start"], "end": t["end"]},
+                    "position": orig_tokens[i1]["start"] if i1 < len(orig_tokens) else 0
+                })
+                insertedCount += 1
+
         elif tag == "replace":
+            mistakes.append({
+                "tag": "replace",
+                "expected": {
+                    "start": orig_tokens[i1]["start"],
+                    "end": orig_tokens[i2 - 1]["end"]
+                },
+                "spoken": {
+                    "start": spok_tokens[j1]["start"],
+                    "end": spok_tokens[j2 - 1]["end"]
+                },
+            })
             replacedCount += (i2 - i1)
 
-    total = replacedCount + insertedCount + missingCount
-    accuracy = int(100 - (total / len(orig_tokens) * 100))
+    total_mistake_count = replacedCount + insertedCount + missingCount
+
+    if len(orig_tokens) == 0:
+        accuracy = 0
+    else:
+        accuracy = int(100 - (total_mistake_count / len(orig_tokens) * 100))
+
+    # Important: ensure firestore safe format
+    mistakes = json.loads(json.dumps(mistakes))
+
+    # =====================================================
+    # FIRESTORE UPDATE (UNCHANGED STRUCTURE)
+    # =====================================================
 
     task_ref.update({
-        "accuracy": accuracy,
-        "spokenText": spoken_text,
+        "mistakes": mistakes,
         "errorCount": {
             "replacedCount": replacedCount,
             "insertedCount": insertedCount,
             "missingCount": missingCount
         },
-        "isMistakesAvailable": True
+        "accuracy": accuracy,
+        "isMistakesAvailable": True,
+        "spokenText": spoken_text
     })
-    print(accuracy)
 
-    return {"success": True, "accuracy": accuracy}
+    print("Updated successfully")
+    print("Accuracy:", accuracy)
+
+    return {
+        "success": True,
+        "accuracy": accuracy
+    }
